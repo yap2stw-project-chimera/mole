@@ -6,12 +6,10 @@ from dotenv import load_dotenv
 import pymysql.cursors
 from ldap3 import Server, Connection, ALL, MODIFY_ADD, MODIFY_DELETE, MODIFY_REPLACE
 from ldap3.core.exceptions import LDAPException, LDAPBindError, LDAPSocketOpenError
-import subprocess
 
 # ---------------- Environment ----------------
 load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
-GUILD = int(os.getenv('DISCORD_GUILD'))
 
 MYSQL_USER = os.getenv('MYSQL_USER')
 MYSQL_HOST = os.getenv('MYSQL_HOST')
@@ -21,29 +19,19 @@ MYSQL_DATABASE = os.getenv('MYSQL_DATABASE')
 LDAP_SERVER = os.getenv('LDAP_SERVER')
 LDAP_USER = os.getenv('LDAP_USER')
 LDAP_PASSWORD = os.getenv('LDAP_PASSWORD')
-LDAP_BASE_DN = os.getenv('LDAP_BASE_DN', 'dc=yetanotherprojecttosavetheworld,dc=org')
+LDAP_BASE_DN = os.getenv('LDAP_BASE_DN', 'dc=awoawo,dc=org')
 USER_OU_DN = f"ou=users,{LDAP_BASE_DN}"
 GROUP_OU_DN = f"ou=groups,{LDAP_BASE_DN}"
 
 NOBODY_UID = "nobody_001"
 NOBODY_DN = f"uid={NOBODY_UID},{USER_OU_DN}"
 
-POSTFIX_MEMBER_GROUP = os.getenv('POSTFIX_MEMBER_GROUP', 'linux_users')
-POSTFIX_ROOT_GROUP = os.getenv('POSTFIX_ROOT_GROUP', 'linux_admins')
 POSTFIX_MEMBER_GID = int(os.getenv('POSTFIX_MEMBER_GID', '10000'))
 POSTFIX_ROOT_GID   = int(os.getenv('POSTFIX_ROOT_GID', '10001'))
-
-POSTFIX_MEMBER_ROLE_ID = int(os.getenv('POSTFIX_MEMBER_ROLE_ID', '1412179766466969661'))
-POSTFIX_ROOT_ROLE_ID   = int(os.getenv('POSTFIX_ROOT_ROLE_ID', '1412179886277263460'))
-
-ROLE_HOOK = os.getenv('ROLE_HOOK')
-
-UNKNOWN_ROLE_ID = int(os.getenv('UNKNOWN_ROLE_ID', '0'))
 
 # ---------------- Discord Bot ----------------
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix='!', intents=intents)
-my_guild = None
 
 # ---------------- MySQL Helpers ----------------
 def get_database_connection():
@@ -60,78 +48,97 @@ def get_database_connection():
         print(f"❌ MySQL connection error: {e}")
         return None
 
-def get_username_from_db(discord_id):
+def get_active_guild_configs():
+    """Return a dict mapping guild_id -> config dict for all active guilds."""
+    conn = get_database_connection()
+    if not conn:
+        return {}
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT * FROM discord_guilds WHERE is_active = 1")
+            rows = cursor.fetchall()
+            return {int(row['guild_id']): row for row in rows}
+    finally:
+        conn.close()
+
+def get_guild_config(guild_id):
+    """Fetch a single guild configuration from the DB."""
     conn = get_database_connection()
     if not conn:
         return None
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT name FROM users WHERE discord_id=%s", (discord_id,))
-            row = cursor.fetchone()
-            return row['name'] if row else None
+            cursor.execute("SELECT * FROM discord_guilds WHERE guild_id = %s AND is_active = 1", (guild_id,))
+            return cursor.fetchone()
     finally:
         conn.close()
 
-def get_email_from_db(discord_id):
+def get_user_from_db(discord_id):
+    """Return dict with id, name, email from DB, or None."""
     conn = get_database_connection()
     if not conn:
         return None
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT email FROM users WHERE discord_id=%s", (discord_id,))
-            row = cursor.fetchone()
-            return row['email'] if row else None
+            cursor.execute("SELECT id, name, email FROM users WHERE discord_id=%s", (discord_id,))
+            return cursor.fetchone()
     finally:
         conn.close()
 
-def get_stored_roles(member_id):
+def format_ldap_group_name(role_name, guild_cfg):
+    """Format the LDAP group name using optional guild prefix."""
+    prefix = (guild_cfg or {}).get('ldap_group_prefix')
+    if prefix:
+        return f"{prefix}_{role_name}"
+    return role_name
+
+def get_stored_roles_for_guild(discord_id, guild_id):
+    """Return stored role names and their mapped LDAP group names for a specific guild."""
     conn = get_database_connection()
     if not conn:
-        return []
+        return {}
     try:
         with conn.cursor() as cursor:
             cursor.execute("""
-                SELECT r.name FROM roles r
+                SELECT r.name, r.ldap_group_name, r.system
+                FROM roles r
                 JOIN user_roles ur ON r.id = ur.role_id
                 JOIN users u ON u.id = ur.user_id
-                WHERE u.discord_id=%s
-            """, (member_id,))
+                WHERE u.discord_id = %s AND r.guild_id = %s
+            """, (discord_id, guild_id))
             rows = cursor.fetchall()
-            return [row['name'] for row in rows] if rows else []
+            return {row['name']: row['ldap_group_name'] or row['name'] for row in rows}
     finally:
         conn.close()
 
-def get_current_groups(conn, username):
-    """
-    Return a list of LDAP groups the given username belongs to.
-    """
-    groups = []
-
+def get_all_user_ldap_groups_in_db(discord_id):
+    """Return a set of all LDAP group names this user belongs to across ALL guilds + system roles."""
+    conn = get_database_connection()
+    if not conn:
+        return set()
     try:
-        conn.search(
-            search_base=LDAP_GROUP_BASE,
-            search_filter=f"(|(memberUid={username})(uniqueMember=uid={username},{LDAP_USER_BASE}))",
-            attributes=["cn"]
-        )
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT r.name, r.ldap_group_name
+                FROM roles r
+                JOIN user_roles ur ON r.id = ur.role_id
+                JOIN users u ON u.id = ur.user_id
+                WHERE u.discord_id = %s
+            """, (discord_id,))
+            rows = cursor.fetchall()
+            return {row['ldap_group_name'] or row['name'] for row in rows}
+    finally:
+        conn.close()
 
-        for entry in conn.entries:
-            groups.append(str(entry.cn))
-
-        print(f"[DEBUG] Current LDAP groups for {username}: {groups}")
-
-    except Exception as e:
-        print(f"❌ Error fetching groups for {username}: {e}")
-
-    return groups
-
-
-def store_user_roles(member):
+def store_user_roles(member, guild_cfg):
+    """Sync a member's roles for their specific guild into MySQL."""
     db_conn = get_database_connection()
     if not db_conn:
         return
     try:
+        guild_id = member.guild.id
         current_roles = {role.name: role.id for role in member.roles if not role.is_default()}
-        db_roles = set(get_stored_roles(member.id))
+        stored_roles = get_stored_roles_for_guild(member.id, guild_id)
 
         with db_conn.cursor() as cursor:
             cursor.execute("SELECT id FROM users WHERE discord_id=%s", (member.id,))
@@ -141,23 +148,36 @@ def store_user_roles(member):
                 return
             user_id = user_row['id']
 
-            # Add or update roles
+            # Add or update roles for this guild
             for role_name, role_id_value in current_roles.items():
-                if role_name not in db_roles:
+                ldap_group = format_ldap_group_name(role_name, guild_cfg)
+                if role_name not in stored_roles:
                     cursor.execute(
-                        "INSERT INTO roles (role_id, name) VALUES (%s, %s) ON DUPLICATE KEY UPDATE name=%s",
-                        (role_id_value, role_name, role_name)
+                        """
+                        INSERT INTO roles (role_id, name, guild_id, ldap_group_name)
+                        VALUES (%s, %s, %s, %s)
+                        ON DUPLICATE KEY UPDATE name=%s, guild_id=%s, ldap_group_name=%s
+                        """,
+                        (role_id_value, role_name, guild_id, ldap_group,
+                         role_name, guild_id, ldap_group)
                     )
-                    cursor.execute("SELECT id FROM roles WHERE role_id=%s", (role_id_value,))
+                    cursor.execute(
+                        "SELECT id FROM roles WHERE role_id=%s AND guild_id=%s",
+                        (role_id_value, guild_id)
+                    )
                     role_row = cursor.fetchone()
                     if role_row:
                         cursor.execute(
                             "INSERT IGNORE INTO user_roles (user_id, role_id) VALUES (%s, %s)",
                             (user_id, role_row['id'])
                         )
-            # Remove old roles
-            for role_name in db_roles - set(current_roles.keys()):
-                cursor.execute("SELECT id FROM roles WHERE name=%s", (role_name,))
+
+            # Remove old roles ONLY for this guild
+            for role_name in set(stored_roles.keys()) - set(current_roles.keys()):
+                cursor.execute(
+                    "SELECT id FROM roles WHERE name=%s AND guild_id=%s",
+                    (role_name, guild_id)
+                )
                 role_row = cursor.fetchone()
                 if role_row:
                     cursor.execute(
@@ -166,7 +186,6 @@ def store_user_roles(member):
                     )
     finally:
         db_conn.close()
-
 
 # ---------------- LDAP Helpers ----------------
 def get_ldap_connection():
@@ -178,23 +197,36 @@ def get_ldap_connection():
         print(f"❌ LDAP connection error: {e}")
         return None
 
+def get_current_groups(conn, username):
+    """Return a list of LDAP groups the given username belongs to."""
+    groups = []
+    try:
+        conn.search(
+            search_base=GROUP_OU_DN,
+            search_filter=f"(|(memberUid={username})(member=uid={username},{USER_OU_DN}))",
+            attributes=["cn"]
+        )
+        for entry in conn.entries:
+            groups.append(str(entry.cn))
+        print(f"[DEBUG] Current LDAP groups for {username}: {groups}")
+    except Exception as e:
+        print(f"❌ Error fetching groups for {username}: {e}")
+    return groups
+
 def ensure_ou_structure(conn):
     """Ensure the LDAP OUs exist, raise error if fails."""
     try:
-        # Users OU
-        conn.search(LDAP_BASE_DN, f"(&(objectClass=organizationalUnit)(ou=users))", attributes=["ou"])
+        conn.search(LDAP_BASE_DN, "(&(objectClass=organizationalUnit)(ou=users))", attributes=["ou"])
         if not conn.entries:
             if not conn.add(USER_OU_DN, ["organizationalUnit", "top"], {"ou": "users"}):
                 raise Exception(f"Failed to create OU: {USER_OU_DN}")
             print(f"✅ Created OU: {USER_OU_DN}")
 
-        # Groups OU
-        conn.search(LDAP_BASE_DN, f"(&(objectClass=organizationalUnit)(ou=groups))", attributes=["ou"])
+        conn.search(LDAP_BASE_DN, "(&(objectClass=organizationalUnit)(ou=groups))", attributes=["ou"])
         if not conn.entries:
             if not conn.add(GROUP_OU_DN, ["organizationalUnit", "top"], {"ou": "groups"}):
                 raise Exception(f"Failed to create OU: {GROUP_OU_DN}")
             print(f"✅ Created OU: {GROUP_OU_DN}")
-
     except Exception as e:
         raise Exception(f"Error ensuring OU structure: {e}")
 
@@ -215,21 +247,15 @@ def ensure_nobody_user(conn):
     except Exception as e:
         raise Exception(f"Error ensuring nobody user: {e}")
 
-def ensure_user_in_ldap(conn, member):
-    """Ensure a Discord member exists in LDAP, raise if fails."""
-    db_username = get_username_from_db(member.id)
-    if not db_username:
-        print(f"⚠ User {member.name} ({member.id}) not in DB, skipping LDAP.")
-        return False  # Skip LDAP provisioning
-
-    """Ensure a Discord member exists in LDAP, raise if fails."""
-    db_email = get_email_from_db(member.id) or f"{db_username}@example.com"
+def ensure_user_in_ldap(conn, db_user):
+    """Ensure a DB user exists in LDAP."""
+    db_username = db_user['name']
+    db_email = db_user['email'] or f"{db_username}@example.com"
     user_dn = f"uid={db_username},{USER_OU_DN}"
 
     try:
         conn.search(USER_OU_DN, f"(uid={db_username})", attributes=["uid"])
         if not conn.entries:
-            # Only add objectClasses that exist in schema
             if not conn.add(user_dn, [
                 'inetOrgPerson', 'organizationalPerson', 'chimeraPerson', 'person', 'top'
             ], {
@@ -257,28 +283,23 @@ def ensure_groupofnames(conn, group_name):
             conn.modify(group_dn, {'member': [(MODIFY_ADD, [NOBODY_DN])]})
     return group_dn
 
-def add_user_to_group(conn, user_dn, role_name):
-    ensure_groupofnames(conn, role_name)
-    conn.modify(f"cn={role_name},{GROUP_OU_DN}", {'member': [(MODIFY_ADD, [user_dn])]})
+def add_user_to_group(conn, user_dn, group_name):
+    ensure_groupofnames(conn, group_name)
+    conn.modify(f"cn={group_name},{GROUP_OU_DN}", {'member': [(MODIFY_ADD, [user_dn])]})
 
-def remove_user_from_group(conn, user_dn, role_name):
-    group_dn = f"cn={role_name},{GROUP_OU_DN}"
+def remove_user_from_group(conn, user_dn, group_name):
+    group_dn = f"cn={group_name},{GROUP_OU_DN}"
     conn.modify(group_dn, {'member': [(MODIFY_DELETE, [user_dn])]})
 
 def ensure_posix_attributes(conn, username, member_roles, uid_number=None):
-    """
-    Voeg POSIX toe als de gebruiker in de juiste Linux Discord rol zit.
-    """
     user_dn = f"uid={username},{USER_OU_DN}"
     allowed_roles = {"linux-root", "linux-member"}
 
     if allowed_roles & set(member_roles):
         gid = POSTFIX_ROOT_GID if "linux-root" in member_roles else POSTFIX_MEMBER_GID
         if uid_number is None:
-            # fallback uidNumber = 10000 + hash(username) % 1000
             uid_number = 10000 + (abs(hash(username)) % 1000)
 
-        # Voeg POSIX objectClasses toe als ze er nog niet zijn
         conn.modify(user_dn, {
             'objectClass': [(MODIFY_ADD, ['posixAccount', 'shadowAccount'])],
             'uidNumber': [(MODIFY_REPLACE, [str(uid_number)])],
@@ -291,12 +312,8 @@ def ensure_posix_attributes(conn, username, member_roles, uid_number=None):
         reset_posix_attributes(conn, username)
 
 def reset_posix_attributes(conn, username):
-    """
-    Verwijder POSIX objectClasses en alle gerelateerde attributen voor niet-Linux gebruikers.
-    """
     user_dn = f"uid={username},{USER_OU_DN}"
     try:
-        # Verwijder alle POSIX attributen
         conn.modify(user_dn, {
             'uidNumber': [(MODIFY_DELETE, [])],
             'gidNumber': [(MODIFY_DELETE, [])],
@@ -308,26 +325,39 @@ def reset_posix_attributes(conn, username):
     except Exception as e:
         print(f"❌ Failed to reset POSIX for {username}: {e}")
 
+# ---------------- Cross-Guild POSIX Evaluation ----------------
+def evaluate_posix_across_guilds(discord_id, guild_configs):
+    """
+    Check all active guilds the user belongs to so we don't strip POSIX
+    just because they don't have the Linux role in one guild.
+    """
+    has_root = False
+    has_member = False
 
+    for guild_id, cfg in guild_configs.items():
+        guild = bot.get_guild(guild_id)
+        if not guild:
+            continue
+        member = guild.get_member(discord_id)
+        if not member:
+            continue
+        role_ids = {r.id for r in member.roles}
+        root_role_id = cfg.get('postfix_root_role_id')
+        member_role_id = cfg.get('postfix_member_role_id')
 
+        if root_role_id and int(root_role_id) in role_ids:
+            has_root = True
+        if member_role_id and int(member_role_id) in role_ids:
+            has_member = True
 
-
-# ---------------- PHP Hook ----------------
-def trigger_php_hook(discord_id, old_role, new_role):
-    php_script = os.path.expanduser(ROLE_HOOK)
-    try:
-        result = subprocess.run(
-            ["php", php_script, str(discord_id), old_role, new_role],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        print(f"✅ PHP hook executed: {result.stdout.strip()}")
-    except Exception as e:
-        print(f"❌ PHP hook error: {e}")
+    if has_root:
+        return ["linux-root"]
+    if has_member:
+        return ["linux-member"]
+    return []
 
 # ---------------- Quota ----------------
-def set_quota(discord_id):
+def set_quota(discord_id, db_user=None):
     db_conn = get_database_connection()
     if not db_conn:
         return 0
@@ -345,10 +375,12 @@ def set_quota(discord_id):
     finally:
         db_conn.close()
 
-    db_username = get_username_from_db(discord_id)
-    if not db_username:
+    if not db_user:
+        db_user = get_user_from_db(discord_id)
+    if not db_user:
         return quota_mb
 
+    db_username = db_user['name']
     conn = get_ldap_connection()
     if conn:
         user_dn = f"uid={db_username},{USER_OU_DN}"
@@ -360,56 +392,107 @@ def set_quota(discord_id):
     return quota_mb
 
 # ---------------- Core Update Function ----------------
-def update_user_groups(member):
+def update_user_groups(member, guild_cfg=None, all_guild_configs=None):
+    if guild_cfg is None:
+        guild_cfg = get_guild_config(member.guild.id)
+    if not guild_cfg:
+        print(f"[DEBUG] Guild {member.guild.id} not configured or inactive in DB, skipping.")
+        return
+
+    db_user = get_user_from_db(member.id)
+    if not db_user:
+        print(f"[DEBUG] User {member.name} not in DB, skipping Discord sync")
+        return
+
     conn = get_ldap_connection()
     if not conn:
         return
 
     try:
-        # Ensure base users exist
         ensure_nobody_user(conn)
+        ensure_user_in_ldap(conn, db_user)
 
-        # Map Discord ID to LDAP username
-        db_username = get_username_from_db(member.id) or member.name
+        db_username = db_user['name']
         user_dn = f"uid={db_username},{USER_OU_DN}"
 
-        # Ensure user exists in LDAP (do NOT set POSIX yet)
-        ensure_user_in_ldap(conn, member)
+        # 1. Update DB roles for THIS guild first
+        stored_before = set(get_stored_roles_for_guild(member.id, member.guild.id).values())
+        store_user_roles(member, guild_cfg)
 
-        # Gather role sets
-        stored_roles = set(get_stored_roles(member.id))
-        current_roles = set(role.name for role in member.roles if not role.is_default())
-        current_role_ids = set(role.id for role in member.roles)
+        # 2. Compute new LDAP groups for this guild
+        current_ldap_groups_this_guild = {
+            format_ldap_group_name(role.name, guild_cfg)
+            for role in member.roles if not role.is_default()
+        }
 
-        # ---------------- REMOVE old roles ----------------
-        for role_name in stored_roles - current_roles:
-            print(f"[DEBUG] ➖ REMOVE {member.name} from group '{role_name}'")
-            remove_user_from_group(conn, user_dn, role_name)
-            trigger_php_hook(member.id, role_name, "")
+        # 3. Get ALL groups the user should still be in across ALL guilds + system roles
+        all_db_ldap_groups = get_all_user_ldap_groups_in_db(member.id)
 
-        # ---------------- ADD new roles ----------------
-        for role_name in current_roles - stored_roles:
-            print(f"[DEBUG] ➕ ADD {member.name} to group '{role_name}'")
-            add_user_to_group(conn, user_dn, role_name)
-            trigger_php_hook(member.id, "", role_name)
+        # Remove from LDAP only if they no longer hold that LDAP group in ANY guild
+        for group_name in stored_before - current_ldap_groups_this_guild:
+            if group_name not in all_db_ldap_groups:
+                print(f"[DEBUG] ➖ REMOVE {member.name} from LDAP group '{group_name}'")
+                remove_user_from_group(conn, user_dn, group_name)
 
-        # ---------------- POSIX Attributes ----------------
-        if POSTFIX_ROOT_ROLE_ID in current_role_ids:
-            # Root Linux user
-            ensure_posix_attributes(conn, db_username, ["linux-root"])
-        elif POSTFIX_MEMBER_ROLE_ID in current_role_ids:
-            # Member Linux user
-            ensure_posix_attributes(conn, db_username, ["linux-member"])
+        # Add new LDAP groups from this guild
+        for group_name in current_ldap_groups_this_guild - stored_before:
+            print(f"[DEBUG] ➕ ADD {member.name} to LDAP group '{group_name}'")
+            add_user_to_group(conn, user_dn, group_name)
+
+        # 4. Evaluate POSIX across ALL active guilds
+        if all_guild_configs is None:
+            all_guild_configs = get_active_guild_configs()
+        posix_roles = evaluate_posix_across_guilds(member.id, all_guild_configs)
+        if posix_roles:
+            ensure_posix_attributes(conn, db_username, posix_roles)
         else:
-            # No Linux role → disable POSIX
             reset_posix_attributes(conn, db_username)
-
-        # ---------------- Update DB ----------------
-        store_user_roles(member)
 
     finally:
         conn.unbind()
 
+def get_ldap_only_users():
+    conn = get_database_connection()
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT u.*, r.name AS role_name, r.ldap_group_name, r.system
+                FROM users u
+                LEFT JOIN user_roles ur ON ur.user_id = u.id
+                LEFT JOIN roles r ON r.id = ur.role_id
+                WHERE u.discord_id IS NULL OR r.system=1
+            """)
+            rows = cursor.fetchall()
+            users = {}
+            for row in rows:
+                user_id = row['id']
+                if user_id not in users:
+                    users[user_id] = {
+                        'name': row['name'],
+                        'email': row['email'],
+                        'roles': set()
+                    }
+                if row['role_name']:
+                    users[user_id]['roles'].add(row['ldap_group_name'] or row['role_name'])
+            return list(users.values())
+    finally:
+        conn.close()
+
+def sync_ldap_only_users():
+    conn = get_ldap_connection()
+    if not conn:
+        return
+    try:
+        ensure_nobody_user(conn)
+        for user in get_ldap_only_users():
+            user_dn = f"uid={user['name']},{USER_OU_DN}"
+            ensure_user_in_ldap(conn, user)
+            for group_name in user['roles']:
+                add_user_to_group(conn, user_dn, group_name)
+    finally:
+        conn.unbind()
 
 # ---------------- Discord Events ----------------
 @bot.event
@@ -425,33 +508,31 @@ async def on_ready():
     try:
         ensure_ou_structure(conn)
         ensure_nobody_user(conn)
+        sync_ldap_only_users()
+
+        guild_configs = get_active_guild_configs()
+        if not guild_configs:
+            print("⚠ No active guilds found in discord_guilds table.")
+            return
+
         for guild in bot.guilds:
+            cfg = guild_configs.get(guild.id)
+            if not cfg:
+                print(f"[DEBUG] Skipping unconfigured guild: {guild.name} ({guild.id})")
+                continue
+
             print(f"[DEBUG] Syncing guild: {guild.name} ({guild.id})")
             for member in guild.members:
-                # skip bots
                 if member.bot:
                     continue
-
-                discord_id = str(member.id)
-                username = member.name
-                member_roles = [role.name for role in member.roles if role.name != "@everyone"]
-
-                print(f"[DEBUG] Processing {username} ({discord_id}) with roles {member_roles}")
-
-                # this will handle:
-                # - ensuring LDAP entry
-                # - enabling/disabling POSIX attrs
-                # - updating quota
-                # - firing PHP hooks
-                update_user_groups(member)
+                update_user_groups(member, guild_cfg=cfg, all_guild_configs=guild_configs)
                 set_quota(member.id)
+
     except Exception as e:
         print(f"❌ Error during on_ready sync: {e}")
-
     finally:
         conn.unbind()
         print("✅ LDAP connection closed.")
-
 
 @bot.event
 async def on_member_update(before, after):
@@ -461,21 +542,23 @@ async def on_member_update(before, after):
 
 @bot.event
 async def on_member_join(member):
-    username = get_username_from_db(member.id)
+    guild_cfg = get_guild_config(member.guild.id)
+    if not guild_cfg:
+        return
 
-    # If the user is NOT in the DB → assign the fallback role
-    if (not username or len(member.roles) <= 1) and UNKNOWN_ROLE_ID:
-        role = member.guild.get_role(UNKNOWN_ROLE_ID)
+    db_user = get_user_from_db(member.id)
+    unknown_role_id = guild_cfg.get('unknown_role_id')
+
+    if (not db_user or len(member.roles) <= 1) and unknown_role_id:
+        role = member.guild.get_role(int(unknown_role_id))
         if role:
             await member.add_roles(role, reason="Auto-assigned unknown user role")
-            print(f"✅ Assigned fallback role to {member.name} ({member.id})")
+            print(f"✅ Assigned fallback role to {member.name} ({member.id}) in {member.guild.name}")
         else:
-            print(f"❌ Unknown role ID {UNKNOWN_ROLE_ID} not found in guild!")
+            print(f"❌ Unknown role ID {unknown_role_id} not found in guild {member.guild.name}!")
 
-    # Continue with normal provisioning
-    update_user_groups(member)
-    set_quota(member.id)
+    update_user_groups(member, guild_cfg=guild_cfg)
+    set_quota(member.id, db_user=db_user)
 
 # ---------------- Run Bot ----------------
 bot.run(TOKEN)
-
